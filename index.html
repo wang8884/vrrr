@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <!-- 关键：禁止缩放，强制适配手机屏幕宽度 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>手机VR呼吸疗愈</title>
+    <style>
+        /* 全局重置：禁止所有默认行为 */
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent; /* 移除点击高亮 */
+        }
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden; /* 禁止滚动 */
+            background-color: #02040a;
+            font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+            touch-action: none; /* 禁止浏览器默认的触摸手势 */
+            position: fixed; /* 防止iOS地址栏收缩导致的布局跳动 */
+        }
+
+        /* 画布层：绝对定位填满屏幕 */
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* UI 层 */
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: #ffffff;
+            text-align: center;
+            /* 适配刘海屏/灵动岛 */
+            padding-top: env(safe-area-inset-top);
+            padding-bottom: env(safe-area-inset-bottom);
+        }
+
+        /* 启动按钮：大尺寸，易点击 */
+        #start-btn {
+            pointer-events: auto;
+            padding: 18px 50px;
+            font-size: 20px;
+            color: #fff;
+            background: rgba(255, 255, 255, 0.15);
+            border: 1px solid rgba(255, 255, 255, 0.5);
+            border-radius: 60px;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            cursor: pointer;
+            transition: transform 0.2s, background 0.2s;
+            outline: none;
+            letter-spacing: 2px;
+            font-weight: 500;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+        }
+
+        #start-btn:active {
+            transform: scale(0.92);
+            background: rgba(255, 255, 255, 0.35);
+        }
+
+        .hint-text {
+            margin-top: 24px;
+            font-size: 15px;
+            opacity: 0.8;
+            font-weight: 300;
+            letter-spacing: 1px;
+        }
+
+        /* 呼吸指导文字 */
+        #breath-guide {
+            position: absolute;
+            bottom: 20%; /* 稍微上调，避开底部手势条 */
+            font-size: 28px;
+            font-weight: 600;
+            opacity: 0;
+            transition: opacity 0.8s ease, transform 2s ease;
+            letter-spacing: 6px;
+            text-shadow: 0 0 20px rgba(76, 200, 220, 0.6);
+        }
+
+        .hidden {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- UI 层 -->
+    <div id="ui-layer">
+        <button id="start-btn">开始深呼吸</button>
+        <div class="hint-text" id="hint">点击启动 • 转动手机沉浸体验</div>
+        <div id="breath-guide">吸气...</div>
+    </div>
+
+    <!-- 核心画布 -->
+    <canvas id="vr-canvas"></canvas>
+
+    <script>
+        /**
+         * 手机端专用优化版
+         * 特性：高清屏适配 (DPR)、触摸优化、性能节流
+         */
+        
+        const canvas = document.getElementById('vr-canvas');
+        const ctx = canvas.getContext('2d', { alpha: false }); // alpha: false 优化性能
+        const startBtn = document.getElementById('start-btn');
+        const hint = document.getElementById('hint');
+        const breathGuide = document.getElementById('breath-guide');
+
+        let width, height;
+        let dpr = window.devicePixelRatio || 1; // 获取设备像素比
+        let isRunning = false;
+        let animationFrameId;
+        
+        // 配置参数 (针对手机屏幕调整)
+        const CONFIG = {
+            starCount: 150,       // 手机性能有限，适当减少粒子数
+            baseRadiusFactor: 0.12, // 呼吸球半径占屏幕宽度的比例 (自适应大小)
+            breatheSpeed: 0.0006, // 稍慢一点，更适合手机观看
+            colors: {
+                bgTop: '#02040a', 
+                bgBottom: '#0f1c2e',
+                sphereCore: 'rgba(100, 220, 255, 0.85)', // 更亮的核心
+                sphereEdge: 'rgba(100, 220, 255, 0.4)',
+                glow: 'rgba(60, 160, 200, 0.4)'
+            }
+        };
+
+        let stars = [];
+
+        // 初始化画布 (关键：处理高清屏)
+        function resize() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            
+            // 设置实际渲染尺寸为 逻辑尺寸 * 像素比
+            canvas.width = width * dpr;
+            canvas.height = height * dpr;
+            
+            // 缩放上下文，使绘图坐标仍使用逻辑像素
+            ctx.scale(dpr, dpr);
+            
+            initStars();
+        }
+
+        // 初始化星星
+        function initStars() {
+            stars = [];
+            for (let i = 0; i < CONFIG.starCount; i++) {
+                stars.push({
+                    x: (Math.random() - 0.5) * width * 2.5, // 分布更广
+                    y: (Math.random() - 0.5) * height * 2.5,
+                    z: Math.random() * 1.5 + 0.5, // 深度
+                    size: Math.random() * 1.2 + 0.5,
+                    alpha: Math.random() * 0.6 + 0.2
+                });
+            }
+        }
+
+        // 动画循环
+        function animate(timestamp) {
+            if (!isRunning) return;
+
+            // 1. 清空并绘制背景
+            // 使用渐变填充，避免 clearRect 导致的闪烁
+            const gradient = ctx.createLinearGradient(0, 0, 0, height);
+            gradient.addColorStop(0, CONFIG.colors.bgTop);
+            gradient.addColorStop(1, CONFIG.colors.bgBottom);
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, width, height);
+
+            // 2. 计算呼吸状态
+            const timeScale = timestamp * CONFIG.breatheSpeed;
+            const breathFactor = Math.sin(timeScale); 
+            // 缩放范围：0.8 ~ 1.4
+            const currentScale = 1 + breathFactor * 0.3;
+            
+            // 动态半径：基于屏幕短边，确保横竖屏都合适
+            const minDimension = Math.min(width, height);
+            const baseRadius = minDimension * CONFIG.baseRadiusFactor;
+            const currentRadius = baseRadius * currentScale;
+
+            updateBreathText(breathFactor);
+
+            // 3. 绘制星星 (视差效果)
+            ctx.fillStyle = '#ffffff';
+            stars.forEach(star => {
+                // 缓慢上浮
+                star.y -= 0.15 * star.z;
+                // 循环重置
+                if (star.y < -height) {
+                    star.y = height * 2;
+                    star.x = (Math.random() - 0.5) * width * 2.5;
+                }
+
+                // 简单的透视投影模拟
+                const screenX = (star.x / 2) + (width / 2);
+                const screenY = (star.y / 2) + (height / 2);
+                const screenZ = star.z; 
+
+                ctx.globalAlpha = star.alpha * (0.5 + 0.5 * screenZ);
+                ctx.beginPath();
+                ctx.arc(screenX, screenY, star.size * screenZ, 0, Math.PI * 2);
+                ctx.fill();
+            });
+            ctx.globalAlpha = 1.0;
+
+            // 4. 绘制呼吸球 (核心)
+            const centerX = width / 2;
+            const centerY = height / 2;
+
+            // A. 外层光晕 (径向渐变)
+            const glowGradient = ctx.createRadialGradient(
+                centerX, centerY, currentRadius * 0.5, 
+                centerX, centerY, currentRadius * 2.2
+            );
+            glowGradient.addColorStop(0, CONFIG.colors.glow);
+            glowGradient.addColorStop(1, 'rgba(0,0,0,0)');
+            
+            ctx.fillStyle = glowGradient;
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, currentRadius * 2.2, 0, Math.PI * 2);
+            ctx.fill();
+
+            // B. 球体主体 (带边缘高光)
+            // 内部颜色
+            ctx.fillStyle = CONFIG.colors.sphereCore;
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, currentRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            // C. 边缘高光环 (增加立体感)
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, currentRadius * 0.95, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // D. 顶部反光 (模拟光源)
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
+            ctx.beginPath();
+            ctx.ellipse(centerX - currentRadius*0.3, centerY - currentRadius*0.3, currentRadius*0.2, currentRadius*0.1, Math.PI/4, 0, Math.PI*2);
+            ctx.fill();
+
+            animationFrameId = requestAnimationFrame(animate);
+        }
+
+        // 更新文字提示
+        function updateBreathText(factor) {
+            // 阈值判断，防止文字频繁闪烁
+            if (factor > 0.2) {
+                if (breathGuide.textContent !== "吸气...") {
+                    breathGuide.textContent = "吸气...";
+                    breathGuide.style.transform = "scale(1.15)";
+                    breathGuide.style.color = "#ffffff";
+                }
+            } else if (factor < -0.2) {
+                if (breathGuide.textContent !== "呼气...") {
+                    breathGuide.textContent = "呼气...";
+                    breathGuide.style.transform = "scale(0.95)";
+                    breathGuide.style.color = "#aaddff";
+                }
+            }
+        }
+
+        // 启动逻辑
+        function startExperience() {
+            if (isRunning) return;
+            
+            // 重新计算尺寸，确保启动时尺寸正确
+            resize();
+            
+            isRunning = true;
+            startBtn.classList.add('hidden');
+            hint.style.opacity = '0';
+            setTimeout(() => { hint.classList.add('hidden'); }, 500);
+            
+            breathGuide.style.opacity = '1';
+            
+            // 尝试全屏 (移动端体验更好)
+            toggleFullscreen();
+
+            const startTime = performance.now();
+            animate(startTime);
+        }
+
+        // 全屏辅助函数
+        function toggleFullscreen() {
+            const elem = document.documentElement;
+            if (elem.requestFullscreen) {
+                elem.requestFullscreen().catch(err => {});
+            } else if (elem.webkitRequestFullscreen) { /* Safari */
+                elem.webkitRequestFullscreen().catch(err => {});
+            } else if (elem.msRequestFullscreen) { /* IE11 */
+                elem.msRequestFullscreen().catch(err => {});
+            }
+        }
+
+        // 事件绑定
+        window.addEventListener('resize', resize);
+        
+        // 兼容 click 和 touchstart
+        const handleStart = (e) => {
+            e.preventDefault(); // 防止双击缩放
+            startExperience();
+        };
+
+        startBtn.addEventListener('click', handleStart);
+        startBtn.addEventListener('touchstart', handleStart, { passive: false });
+
+        // 初始化
+        resize();
+        
+        // 预绘背景
+        const gradient = ctx.createLinearGradient(0, 0, 0, height);
+        gradient.addColorStop(0, CONFIG.colors.bgTop);
+        gradient.addColorStop(1, CONFIG.colors.bgBottom);
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, width, height);
+
+    </script>
+</body>
+</html>
